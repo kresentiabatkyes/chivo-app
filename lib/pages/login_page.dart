@@ -2,7 +2,7 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:firebase_database/firebase_database.dart';
 import '../utils/validators.dart';
-import 'main_page.dart';
+import 'dashboard_page.dart';
 
 class LoginPage extends StatefulWidget {
   const LoginPage({super.key});
@@ -24,7 +24,6 @@ class _LoginPageState extends State<LoginPage> {
   ).ref('peternak');
 
   void _loginUser() async {
-    
     if (!_formKey.currentState!.validate()) {
       return;
     }
@@ -73,14 +72,13 @@ class _LoginPageState extends State<LoginPage> {
           Navigator.pushReplacement(
             context,
             MaterialPageRoute(
-              builder: (context) => MainPage(
+              builder: (context) => DashboardPage(
                 userEmail: inputEmail,
                 userName: loggedInName,
               ),
             ),
           );
         } else {
-          
           showDialog(
             context: context,
             builder: (context) => AlertDialog(
