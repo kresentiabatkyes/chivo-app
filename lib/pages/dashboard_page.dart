@@ -1,18 +1,21 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:io';
 import 'dart:typed_data';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/material.dart';
 import 'package:flutter_local_notifications/flutter_local_notifications.dart';
+import 'package:http/http.dart' as http;
 
 class DashboardPage extends StatefulWidget {
   final String userEmail;
   final String userName;
+  final bool isVisitor;
 
   const DashboardPage({
     super.key,
     required this.userEmail,
     required this.userName,
+    this.isVisitor = false, // Default false = Mode Tim CHIVO (Full CRUD)
   });
 
   @override
@@ -23,8 +26,8 @@ class _DashboardPageState extends State<DashboardPage> {
   int _currentIndex = 0;
   bool _isCameraConnected = true;
 
-  // Alamat IPv4 aktif laptop (10.126.114.24) untuk live stream Flask
-  final String _streamUrl = 'http://10.126.114.24:5000/video_feed';
+  // Default IPv4 aktif laptop; otomatis diperbarui jika /config/stream_url di Firebase diisi
+  String _streamUrl = 'http://10.126.114.24:5000/video_feed';
   final String _firebaseBaseUrl =
       'https://chivo-996da-default-rtdb.asia-southeast1.firebasedatabase.app';
 
@@ -51,21 +54,17 @@ class _DashboardPageState extends State<DashboardPage> {
   @override
   void initState() {
     super.initState();
-    _initNotification();
+    if (!kIsWeb && !widget.isVisitor) {
+      _initNotification();
+    }
     _fetchAllFirebaseData();
     _pollingTimer = Timer.periodic(const Duration(seconds: 2), (_) {
       _fetchAllFirebaseData();
     });
   }
 
-  HttpClient _createHttpClient() {
-    final client = HttpClient();
-    client.connectionTimeout = const Duration(seconds: 4);
-    client.badCertificateCallback = (cert, host, port) => true;
-    return client;
-  }
-
   Future<void> _initNotification() async {
+    if (kIsWeb || widget.isVisitor) return;
     const AndroidInitializationSettings androidSettings =
         AndroidInitializationSettings('@mipmap/ic_launcher');
 
@@ -81,6 +80,7 @@ class _DashboardPageState extends State<DashboardPage> {
   }
 
   Future<void> _showBannerNotification(String judul, String pesan) async {
+    if (kIsWeb || widget.isVisitor) return;
     const AndroidNotificationDetails androidDetails =
         AndroidNotificationDetails(
       'chivo_alert_channel',
@@ -110,6 +110,9 @@ class _DashboardPageState extends State<DashboardPage> {
   }
 
   void _triggerAlert(String judul, String pesan) {
+    // Pengunjung tidak boleh melakukan Create/Write ke Firebase
+    if (widget.isVisitor) return;
+
     final waktu = _formatWaktuSekarang();
 
     if (mounted) {
@@ -131,23 +134,40 @@ class _DashboardPageState extends State<DashboardPage> {
 
   Future<void> _fetchAllFirebaseData() async {
     await Future.wait([
+      _fetchStreamConfig(),
       _fetchSensorData(),
       _fetchNotifications(),
     ]);
   }
 
-  Future<void> _fetchSensorData() async {
-    HttpClient? client;
+  Future<void> _fetchStreamConfig() async {
     try {
-      client = _createHttpClient();
-      final request = await client
-          .getUrl(Uri.parse('$_firebaseBaseUrl/sensor_data.json'));
-      final response =
-          await request.close().timeout(const Duration(seconds: 4));
+      final response = await http
+          .get(Uri.parse('$_firebaseBaseUrl/config/stream_url.json'))
+          .timeout(const Duration(seconds: 4));
 
       if (response.statusCode == 200) {
-        final body = await response.transform(utf8.decoder).join();
-        final dataValue = jsonDecode(body);
+        final urlData = jsonDecode(response.body);
+        if (urlData is String &&
+            urlData.isNotEmpty &&
+            urlData != _streamUrl &&
+            mounted) {
+          setState(() {
+            _streamUrl = urlData;
+          });
+        }
+      }
+    } catch (_) {}
+  }
+
+  Future<void> _fetchSensorData() async {
+    try {
+      final response = await http
+          .get(Uri.parse('$_firebaseBaseUrl/sensor_data.json'))
+          .timeout(const Duration(seconds: 4));
+
+      if (response.statusCode == 200) {
+        final dataValue = jsonDecode(response.body);
 
         if (dataValue is Map && mounted) {
           int total =
@@ -171,7 +191,7 @@ class _DashboardPageState extends State<DashboardPage> {
             persen = "${p.toStringAsFixed(0)}%";
           }
 
-          if (pasif > 0 && pasif > _prevAyamPasif) {
+          if (!widget.isVisitor && pasif > 0 && pasif > _prevAyamPasif) {
             final now = DateTime.now();
             if (now.difference(_lastPassiveAlert).inSeconds >= 30) {
               _lastPassiveAlert = now;
@@ -192,27 +212,23 @@ class _DashboardPageState extends State<DashboardPage> {
           });
         }
       }
-    } catch (_) {
-    } finally {
-      client?.close(force: true);
-    }
+    } catch (_) {}
   }
 
   Future<void> _fetchNotifications() async {
-    HttpClient? client;
     try {
-      client = _createHttpClient();
-      final request = await client
-          .getUrl(Uri.parse('$_firebaseBaseUrl/notifikasi.json'));
-      final response =
-          await request.close().timeout(const Duration(seconds: 4));
+      final response = await http
+          .get(Uri.parse('$_firebaseBaseUrl/notifikasi.json'))
+          .timeout(const Duration(seconds: 4));
 
       if (response.statusCode == 200) {
-        final body = await response.transform(utf8.decoder).join();
-        final data = jsonDecode(body);
+        final data = jsonDecode(response.body);
 
         if (data == null) {
           _isInitialNotifLoad = false;
+          if (mounted) {
+            setState(() => _notifList = []);
+          }
           return;
         }
 
@@ -235,7 +251,9 @@ class _DashboardPageState extends State<DashboardPage> {
                 'waktu': waktu,
               });
 
-              if (!_isInitialNotifLoad && !_knownNotifKeys.contains(keyStr)) {
+              if (!widget.isVisitor &&
+                  !_isInitialNotifLoad &&
+                  !_knownNotifKeys.contains(keyStr)) {
                 _showBannerNotification(
                   judul,
                   pesan.isNotEmpty
@@ -248,43 +266,36 @@ class _DashboardPageState extends State<DashboardPage> {
           }
 
           _isInitialNotifLoad = false;
-          if (firebaseItems.isNotEmpty) {
-            setState(() {
-              _notifList = firebaseItems.reversed.take(30).toList();
-            });
-          }
+          setState(() {
+            _notifList = firebaseItems.reversed.take(30).toList();
+          });
         }
       }
-    } catch (_) {
-    } finally {
-      client?.close(force: true);
-    }
+    } catch (_) {}
   }
 
   Future<void> _postNotificationToFirebase(
       String judul, String pesan, String waktu) async {
-    HttpClient? client;
+    if (widget.isVisitor) return;
     try {
-      client = _createHttpClient();
-      final request = await client
-          .postUrl(Uri.parse('$_firebaseBaseUrl/notifikasi.json'));
-      request.headers.contentType = ContentType.json;
-      request.write(jsonEncode({
-        'tipe': 'Critical Alert',
-        'judul': judul,
-        'pesan': pesan,
-        'waktu': waktu,
-      }));
-      final response = await request.close();
-      final body = await response.transform(utf8.decoder).join();
-      final decoded = jsonDecode(body);
+      final response = await http
+          .post(
+            Uri.parse('$_firebaseBaseUrl/notifikasi.json'),
+            headers: {'Content-Type': 'application/json'},
+            body: jsonEncode({
+              'tipe': 'Critical Alert',
+              'judul': judul,
+              'pesan': pesan,
+              'waktu': waktu,
+            }),
+          )
+          .timeout(const Duration(seconds: 4));
+
+      final decoded = jsonDecode(response.body);
       if (decoded is Map && decoded['name'] != null) {
         _knownNotifKeys.add(decoded['name'].toString());
       }
-    } catch (_) {
-    } finally {
-      client?.close(force: true);
-    }
+    } catch (_) {}
   }
 
   void _handleCameraStatusChanged(bool isConnected) {
@@ -293,7 +304,7 @@ class _DashboardPageState extends State<DashboardPage> {
         _isCameraConnected = isConnected;
       });
 
-      if (!isConnected) {
+      if (!isConnected && !widget.isVisitor) {
         final now = DateTime.now();
         if (now.difference(_lastCameraOfflineAlert).inSeconds >= 30) {
           _lastCameraOfflineAlert = now;
@@ -307,21 +318,19 @@ class _DashboardPageState extends State<DashboardPage> {
   }
 
   Future<void> _clearAllNotifications() async {
+    // Pengunjung dilarang menghapus riwayat notifikasi
+    if (widget.isVisitor) return;
+
     setState(() {
       _notifList = [];
       _knownNotifKeys.clear();
     });
 
-    HttpClient? client;
     try {
-      client = _createHttpClient();
-      final request = await client
-          .deleteUrl(Uri.parse('$_firebaseBaseUrl/notifikasi.json'));
-      await request.close();
-    } catch (_) {
-    } finally {
-      client?.close(force: true);
-    }
+      await http
+          .delete(Uri.parse('$_firebaseBaseUrl/notifikasi.json'))
+          .timeout(const Duration(seconds: 4));
+    } catch (_) {}
   }
 
   @override
@@ -391,10 +400,34 @@ class _DashboardPageState extends State<DashboardPage> {
     return Scaffold(
       backgroundColor: const Color(0xFFF9FAF7),
       appBar: AppBar(
-        title: const Text(
-          "CHIVO",
-          style: TextStyle(
-              color: Colors.white, fontWeight: FontWeight.bold, fontSize: 20),
+        title: Row(
+          children: [
+            const Text(
+              "CHIVO",
+              style: TextStyle(
+                  color: Colors.white,
+                  fontWeight: FontWeight.bold,
+                  fontSize: 20),
+            ),
+            if (widget.isVisitor) ...[
+              const SizedBox(width: 8),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                decoration: BoxDecoration(
+                  color: Colors.amber.shade700,
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: const Text(
+                  "MODE PENGUNJUNG",
+                  style: TextStyle(
+                    color: Colors.white,
+                    fontSize: 10,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+            ],
+          ],
         ),
         backgroundColor: const Color(0xFF2E7D32),
         iconTheme: const IconThemeData(color: Colors.white),
@@ -413,7 +446,9 @@ class _DashboardPageState extends State<DashboardPage> {
                     color: Colors.white),
               ),
               accountEmail: Text(
-                widget.userEmail,
+                widget.isVisitor
+                    ? "Akses Tamu Expo (Hanya Lihat)"
+                    : widget.userEmail,
                 style: const TextStyle(fontSize: 13, color: Colors.white70),
               ),
               currentAccountPicture: const CircleAvatar(
@@ -434,16 +469,18 @@ class _DashboardPageState extends State<DashboardPage> {
                 setState(() => _currentIndex = 0);
               },
             ),
-            ListTile(
-              leading: const Icon(Icons.logout, color: Colors.red),
-              title: const Text('Keluar',
-                  style: TextStyle(
-                      color: Colors.red, fontWeight: FontWeight.w500)),
-              onTap: () {
-                Navigator.pop(context);
-                _showLogoutDialog(context);
-              },
-            ),
+            // Tombol keluar hanya ditampilkan untuk akun Tim (bukan pengunjung QR)
+            if (!widget.isVisitor)
+              ListTile(
+                leading: const Icon(Icons.logout, color: Colors.red),
+                title: const Text('Keluar',
+                    style: TextStyle(
+                        color: Colors.red, fontWeight: FontWeight.w500)),
+                onTap: () {
+                  Navigator.pop(context);
+                  _showLogoutDialog(context);
+                },
+              ),
           ],
         ),
       ),
@@ -456,7 +493,28 @@ class _DashboardPageState extends State<DashboardPage> {
           SingleChildScrollView(
             child: Column(
               children: [
-                // Kotak Live Stream (otomatis abu-abu gelap saat kamera mati/dicabut)
+                if (widget.isVisitor)
+                  Container(
+                    width: double.infinity,
+                    color: Colors.amber.shade100,
+                    padding:
+                        const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                    child: const Row(
+                      children: [
+                        Icon(Icons.visibility, size: 16, color: Colors.black87),
+                        SizedBox(width: 8),
+                        Expanded(
+                          child: Text(
+                            "Mode Demo Expo: Anda dapat memantau kondisi kandang secara real-time (hanya lihat).",
+                            style:
+                                TextStyle(fontSize: 12, color: Colors.black87),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+
+                // Kotak Live Stream
                 Container(
                   width: double.infinity,
                   height: 220,
@@ -465,6 +523,7 @@ class _DashboardPageState extends State<DashboardPage> {
                     fit: StackFit.expand,
                     children: [
                       MjpegStreamView(
+                        key: ValueKey(_streamUrl),
                         streamUrl: _streamUrl,
                         onStatusChanged: _handleCameraStatusChanged,
                       ),
@@ -652,7 +711,7 @@ class _DashboardPageState extends State<DashboardPage> {
           ),
 
           // ==========================================
-          // TAB 1: RIWAYAT NOTIFIKASI
+          // TAB 1: RIWAYAT NOTIFIKASI (READ-ONLY UNTUK PENGUNJUNG)
           // ==========================================
           ListView(
             padding: const EdgeInsets.all(16),
@@ -667,7 +726,8 @@ class _DashboardPageState extends State<DashboardPage> {
                         fontWeight: FontWeight.bold,
                         color: Colors.black54),
                   ),
-                  if (_notifList.isNotEmpty)
+                  // Tombol Bersihkan (Delete) HANYA muncul untuk Tim CHIVO (!widget.isVisitor)
+                  if (_notifList.isNotEmpty && !widget.isVisitor)
                     GestureDetector(
                       onTap: _clearAllNotifications,
                       child: const Text(
@@ -681,6 +741,16 @@ class _DashboardPageState extends State<DashboardPage> {
                 ],
               ),
               const SizedBox(height: 12),
+              if (_notifList.isEmpty)
+                const Padding(
+                  padding: EdgeInsets.only(top: 40),
+                  child: Center(
+                    child: Text(
+                      "Belum ada riwayat peringatan.",
+                      style: TextStyle(color: Colors.black45, fontSize: 13),
+                    ),
+                  ),
+                ),
               ..._notifList.map(
                 (item) => Container(
                   margin: const EdgeInsets.only(bottom: 12),
@@ -760,7 +830,7 @@ class _DashboardPageState extends State<DashboardPage> {
 }
 
 // ============================================================
-// WIDGET PEMUTAR LIVE STREAM MJPEG DENGAN WATCHDOG 2 DETIK
+// WIDGET PEMUTAR LIVE STREAM MJPEG (KOMPATIBEL WEB & ANDROID)
 // ============================================================
 class MjpegStreamView extends StatefulWidget {
   final String streamUrl;
@@ -779,7 +849,7 @@ class MjpegStreamView extends StatefulWidget {
 class _MjpegStreamViewState extends State<MjpegStreamView> {
   Uint8List? _currentFrame;
   bool _hasError = false;
-  HttpClient? _httpClient;
+  http.Client? _httpClient;
   bool _isDisposed = false;
   DateTime _lastFrameTime = DateTime.now();
   Timer? _watchdogTimer;
@@ -787,8 +857,10 @@ class _MjpegStreamViewState extends State<MjpegStreamView> {
   @override
   void initState() {
     super.initState();
-    _startWatchdog();
-    _startStream();
+    if (!kIsWeb) {
+      _startWatchdog();
+      _startStream();
+    }
   }
 
   void _setOfflineState() {
@@ -812,7 +884,7 @@ class _MjpegStreamViewState extends State<MjpegStreamView> {
 
       final selisihMs = DateTime.now().difference(_lastFrameTime).inMilliseconds;
       if (selisihMs >= 2000) {
-        _httpClient?.close(force: true);
+        _httpClient?.close();
         _setOfflineState();
       }
     });
@@ -821,14 +893,15 @@ class _MjpegStreamViewState extends State<MjpegStreamView> {
   Future<void> _startStream() async {
     while (!_isDisposed) {
       try {
-        _httpClient = HttpClient();
-        _httpClient!.connectionTimeout = const Duration(seconds: 2);
-        final request = await _httpClient!.getUrl(Uri.parse(widget.streamUrl));
-        final response =
-            await request.close().timeout(const Duration(seconds: 2));
+        _httpClient = http.Client();
+        final request = http.Request('GET', Uri.parse(widget.streamUrl));
+        final response = await _httpClient!
+            .send(request)
+            .timeout(const Duration(seconds: 2));
 
         final List<int> buffer = [];
-        await for (final chunk in response.timeout(const Duration(seconds: 2))) {
+        await for (final chunk
+            in response.stream.timeout(const Duration(seconds: 2))) {
           if (_isDisposed) break;
           buffer.addAll(chunk);
 
@@ -872,7 +945,7 @@ class _MjpegStreamViewState extends State<MjpegStreamView> {
         _setOfflineState();
         await Future.delayed(const Duration(seconds: 1));
       } finally {
-        _httpClient?.close(force: true);
+        _httpClient?.close();
       }
     }
   }
@@ -881,21 +954,11 @@ class _MjpegStreamViewState extends State<MjpegStreamView> {
   void dispose() {
     _isDisposed = true;
     _watchdogTimer?.cancel();
-    _httpClient?.close(force: true);
+    _httpClient?.close();
     super.dispose();
   }
 
-  @override
-  Widget build(BuildContext context) {
-    if (_currentFrame != null && !_hasError) {
-      return Image.memory(
-        _currentFrame!,
-        fit: BoxFit.cover,
-        gaplessPlayback: true,
-      );
-    }
-
-    // Tampilan layar abu-abu gelap dengan ikon kamera mati seperti awal
+  Widget _buildOfflineView() {
     return const Center(
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
@@ -909,5 +972,31 @@ class _MjpegStreamViewState extends State<MjpegStreamView> {
         ],
       ),
     );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (kIsWeb) {
+      return Image.network(
+        widget.streamUrl,
+        fit: BoxFit.cover,
+        errorBuilder: (context, error, stackTrace) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            widget.onStatusChanged?.call(false);
+          });
+          return _buildOfflineView();
+        },
+      );
+    }
+
+    if (_currentFrame != null && !_hasError) {
+      return Image.memory(
+        _currentFrame!,
+        fit: BoxFit.cover,
+        gaplessPlayback: true,
+      );
+    }
+
+    return _buildOfflineView();
   }
 }
