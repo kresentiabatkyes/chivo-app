@@ -4,105 +4,210 @@ import math
 import threading
 import numpy as np
 import requests
+from collections import deque, Counter
 from datetime import datetime
 from flask import Flask, Response
+from ultralytics import YOLO
 
 # ==========================================
-# KONFIGURASI SISTEM CHIVO
+# KONFIGURASI SISTEM CHIVO (IDENTITY-LOCKED ID 1..5)
 # ==========================================
 FIREBASE_BASE_URL = "https://chivo-996da-default-rtdb.asia-southeast1.firebasedatabase.app"
-CAMERA_INDEX = 1              # Webcam eksternal USB
+PREFERRED_CAMERA_INDICES = [1, 2, 0]  # Prioritaskan USB Webcam (1/2) sebelum kamera laptop (0)
+MODEL_PATH = "best.pt"                # Model YOLO terlatih di folder proyek
 
-PASSIVE_TIME_LIMIT = 30.0     # Batas waktu diam (detik) sebelum dianggap PASIF
+MAX_CHICKS_IN_COOP = 5        # 5 ID permanen (ID 1 s.d. ID 5)
+CONF_THRESHOLD = 0.30         # Turunkan ke 0.30 agar 5 ayam selalu terdeteksi meski menunduk
+IOU_THRESHOLD = 0.45          # Menggabungkan kotak bertumpuk liar otomatis lewat NMS YOLO
+MAX_ATTACHED_PER_HOST = 1     # 1 ayam induk maksimal ditempeli 1 kotak sembunyi (anti numpuk 4 kotak!)
+ATTACH_MAX_DIST = 95.0        # Hanya tempelkan jika jaraknya memang dekat (< 95 px)
+
+# Parameter Perilaku Fisiologis Anak Ayam (Siang vs Malam)
+DAY_PASSIVE_LIMIT = 180.0     # Siang hari: diam >= 3 menit (180s) -> PASIF (Lemas/Sakit)
+NIGHT_PASSIVE_LIMIT = 600.0   # Malam hari: diam >= 10 menit (600s) & menyendiri -> PASIF
+ISOLATION_DISTANCE = 110.0    # Jarak minimal (piksel) dari ayam lain untuk dianggap menyendiri
 MOVEMENT_THRESHOLD = 14.0     # Jarak piksel minimal agar pergerakan dihitung AKTIF
+
 FIREBASE_SYNC_INTERVAL = 2.0  # Kirim data ke Firebase setiap 2 detik
-ALERT_COOLDOWN = 60.0         # Jeda antar notifikasi (detik) untuk ID ayam yang sama
+ALERT_COOLDOWN = 120.0        # Jeda antar notifikasi (detik) untuk ID ayam yang sama
+
+# Optimasi Stream Cloudflare Tunnel (Mulus & Ringan)
+STREAM_WIDTH = 480
+STREAM_HEIGHT = 360
+STREAM_JPEG_QUALITY = 55
+STREAM_FPS_DELAY = 0.05
 
 # ==========================================
-# INISIALISASI FLASK & VARIABEL GLOBAL
+# INISIALISASI FLASK, YOLO & VARIABEL GLOBAL
 # ==========================================
 app = Flask(__name__)
-output_frame = None
+latest_jpeg_bytes = None
 frame_lock = threading.Lock()
 
-tracked_chicks = {}
-next_chick_id = 1
+print(f"[INFO] Memuat model YOLO dari {MODEL_PATH}...")
+model = YOLO(MODEL_PATH)
+
+chick_identities = {}
 last_firebase_sync = 0.0
+active_camera_index = None
+
+count_history = deque(maxlen=15)
+active_history = deque(maxlen=15)
+passive_history = deque(maxlen=15)
 
 
 # ==========================================
-# DETEKSI & PEMISAH ANAK AYAM BERDEMPETAN
+# HELPER PEMBUKA KAMERA EKSTERNAL OTOMATIS
 # ==========================================
-def detect_yellow_chicks(frame):
-    hsv = cv2.cvtColor(frame, cv2.COLOR_BGR2HSV)
+def open_external_camera():
+    global active_camera_index
+    for idx in PREFERRED_CAMERA_INDICES:
+        cap = cv2.VideoCapture(idx, cv2.CAP_DSHOW)
+        if cap.isOpened():
+            ret, test_frame = cap.read()
+            if ret and test_frame is not None:
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                active_camera_index = idx
+                return cap
+        cap.release()
+    active_camera_index = None
+    return cv2.VideoCapture()
 
-    lower_yellow = np.array([18, 65, 130])
-    upper_yellow = np.array([42, 255, 255])
-    mask = cv2.inRange(hsv, lower_yellow, upper_yellow)
 
-    kernel_open = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    kernel_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel_open)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel_close)
+# ==========================================
+# EKSTRAKSI SIDIK WARNA & UKURAN TIAP AYAM
+# ==========================================
+def extract_chick_signature(frame, x1, y1, x2, y2):
+    roi = frame[max(0, y1):min(frame.shape[0], y2), max(0, x1):min(frame.shape[1], x2)]
+    area = max(1.0, float((x2 - x1) * (y2 - y1)))
+    if roi.size == 0:
+        return None, area
 
-    contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    hist = cv2.calcHist([hsv], [0, 1], None, [16, 16], [0, 180, 0, 256])
+    cv2.normalize(hist, hist, 0, 1, cv2.NORM_MINMAX)
+    return hist, area
 
-    detections = []
+
+def compare_signatures(hist_a, area_a, hist_b, area_b):
+    color_sim = 0.5
+    if hist_a is not None and hist_b is not None:
+        corr = cv2.compareHist(hist_a, hist_b, cv2.HISTCMP_CORREL)
+        color_sim = max(0.0, min(1.0, (corr + 1.0) / 2.0))
+
+    size_ratio = min(area_a, area_b) / max(area_a, area_b)
+    return (0.65 * color_sim) + (0.35 * size_ratio)
+
+
+# ==========================================
+# VALIDASI BENTUK KOTAK (TOLAK DINDING KARDUS / WADAH)
+# ==========================================
+def is_valid_chick_box(x1, y1, x2, y2, frame_w, frame_h):
+    w = x2 - x1
+    h = y2 - y1
+    if w < 32 or h < 32:
+        return False
+    if w > frame_w * 0.45 or h > frame_h * 0.50:
+        return False
+    aspect = w / float(h)
+    if aspect > 2.3 or aspect < 0.38:
+        return False
+    if y2 < 60 or y1 > (frame_h - 35):
+        return False
+    return True
+
+
+def has_chick_color(frame, x1, y1, x2, y2):
+    roi = frame[max(0, y1):min(frame.shape[0], y2), max(0, x1):min(frame.shape[1], x2)]
+    if roi.size == 0:
+        return False
+    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    mask_yellow = cv2.inRange(hsv, np.array([12, 55, 110]), np.array([42, 255, 255]))
+    mask_white = cv2.inRange(hsv, np.array([0, 0, 195]), np.array([180, 45, 255]))
+    chick_pixels = cv2.countNonZero(cv2.bitwise_or(mask_yellow, mask_white))
+    return (chick_pixels / float(roi.shape[0] * roi.shape[1])) >= 0.25
+
+
+# ==========================================
+# DETEKSI HYBRID: YOLO (best.pt) + AYAM BESAR PUTIH-ORANYE
+# ==========================================
+def detect_chicks_hybrid(frame):
     frame_h, frame_w = frame.shape[:2]
-    frame_area = frame_h * frame_w
+    results = model.predict(
+        frame,
+        conf=CONF_THRESHOLD,
+        iou=IOU_THRESHOLD,
+        imgsz=480,
+        verbose=False,
+    )
 
+    raw_dets = []
+    if results and len(results) > 0 and results[0].boxes is not None:
+        boxes = results[0].boxes
+        xyxy_list = boxes.xyxy.cpu().numpy()
+        conf_list = boxes.conf.cpu().numpy()
+
+        for (box, conf) in zip(xyxy_list, conf_list):
+            x1, y1, x2, y2 = map(int, box)
+            if not is_valid_chick_box(x1, y1, x2, y2, frame_w, frame_h):
+                continue
+            if not has_chick_color(frame, x1, y1, x2, y2):
+                continue
+            cx = (x1 + x2) / 2.0
+            cy = (y1 + y2) / 2.0
+            raw_dets.append((x1, y1, x2, y2, cx, cy, float(conf)))
+
+    # Detektor cadangan khusus ayam berbulu putih-oranye (ayam besar & ayam kuning-putih)
+    blurred = cv2.GaussianBlur(frame, (7, 7), 0)
+    hsv = cv2.cvtColor(blurred, cv2.COLOR_BGR2HSV)
+    mask_white = cv2.inRange(hsv, np.array([0, 0, 195]), np.array([180, 45, 255]))
+    mask_orange = cv2.inRange(hsv, np.array([10, 75, 130]), np.array([26, 255, 255]))
+    mask_big = cv2.bitwise_or(mask_white, mask_orange)
+
+    mask_big = cv2.morphologyEx(mask_big, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
+    mask_big = cv2.morphologyEx(mask_big, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (11, 11)))
+
+    contours, _ = cv2.findContours(mask_big, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
     for cnt in contours:
         area = cv2.contourArea(cnt)
-        if area < (frame_area * 0.0035) or area > (frame_area * 0.25):
+        # Turunkan batas minimal ke 0.018 agar ayam besar di segala sudut selalu tertangkap
+        if area < (frame_w * frame_h * 0.018) or area > (frame_w * frame_h * 0.18):
             continue
-
         x, y, w, h = cv2.boundingRect(cnt)
+        x1, y1, x2, y2 = x, y, x + w, y + h
+        if not is_valid_chick_box(x1, y1, x2, y2, frame_w, frame_h):
+            continue
+        cx = x1 + w / 2.0
+        cy = y1 + h / 2.0
+        if all(math.hypot(cx - d[4], cy - d[5]) > 52.0 for d in raw_dets):
+            raw_dets.append((x1, y1, x2, y2, cx, cy, 0.35))
 
-        local_mask = np.zeros((h, w), dtype=np.uint8)
-        shifted_cnt = cnt - [x, y]
-        cv2.drawContours(local_mask, [shifted_cnt], -1, 255, -1)
+    raw_dets = sorted(raw_dets, key=lambda d: d[6], reverse=True)
+    kept = []
+    for det in raw_dets:
+        x1, y1, x2, y2, cx, cy, conf = det
+        area_a = max(1, (x2 - x1) * (y2 - y1))
+        duplicate = False
+        for k in kept:
+            kx1, ky1, kx2, ky2, kcx, kcy, _, _, _ = k
+            if math.hypot(cx - kcx, cy - kcy) < 42.0:
+                duplicate = True
+                break
+            ix1, iy1 = max(x1, kx1), max(y1, ky1)
+            ix2, iy2 = min(x2, kx2), min(y2, ky2)
+            if ix2 > ix1 and iy2 > iy1:
+                inter = (ix2 - ix1) * (iy2 - iy1)
+                area_b = max(1, (kx2 - kx1) * (ky2 - ky1))
+                if (inter / float(min(area_a, area_b))) > 0.42:
+                    duplicate = True
+                    break
+        if not duplicate:
+            hist, area = extract_chick_signature(frame, x1, y1, x2, y2)
+            kept.append((x1, y1, x2, y2, cx, cy, conf, hist, area))
 
-        dist_transform = cv2.distanceTransform(local_mask, cv2.DIST_L2, 5)
-        max_dist = dist_transform.max()
-
-        _, sure_fg = cv2.threshold(dist_transform, 0.62 * max_dist, 255, 0)
-        sure_fg = np.uint8(sure_fg)
-
-        sub_contours, _ = cv2.findContours(sure_fg, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
-
-        valid_centers = []
-        for sc in sub_contours:
-            if cv2.contourArea(sc) >= 18:
-                M = cv2.moments(sc)
-                if M["m00"] > 0:
-                    scx = int(M["m10"] / M["m00"]) + x
-                    scy = int(M["m01"] / M["m00"]) + y
-                    valid_centers.append((scx, scy))
-
-        if len(valid_centers) > 1:
-            radius = int(max_dist * 1.35)
-            for (scx, scy) in valid_centers:
-                bx1 = max(0, scx - radius)
-                by1 = max(0, scy - radius)
-                bx2 = min(frame_w, scx + radius)
-                by2 = min(frame_h, scy + radius)
-                detections.append((bx1, by1, bx2, by2, float(scx), float(scy)))
-        else:
-            if area > (frame_area * 0.048):
-                if w >= h:
-                    mid_x = x + w // 2
-                    detections.append((x, y, mid_x, y + h, float(x + w * 0.25), float(y + h * 0.5)))
-                    detections.append((mid_x, y, x + w, y + h, float(x + w * 0.75), float(y + h * 0.5)))
-                else:
-                    mid_y = y + h // 2
-                    detections.append((x, y, x + w, mid_y, float(x + w * 0.5), float(y + h * 0.25)))
-                    detections.append((x, mid_y, x + w, y + h, float(x + w * 0.5), float(y + h * 0.75)))
-            else:
-                cx = x + w / 2.0
-                cy = y + h / 2.0
-                detections.append((x, y, x + w, y + h, cx, cy))
-
-    return detections
+    return kept[:MAX_CHICKS_IN_COOP]
 
 
 # ==========================================
@@ -156,19 +261,17 @@ def send_notification_to_firebase(judul, pesan):
 # LOOP UTAMA PEMROSESAN KAMERA & AI
 # ==========================================
 def detection_loop():
-    global output_frame, last_firebase_sync, next_chick_id
+    global latest_jpeg_bytes, last_firebase_sync
 
-    cap = cv2.VideoCapture(CAMERA_INDEX)
-    cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+    cap = open_external_camera()
 
     failed_reads = 0
     camera_offline_notified = False
 
     if not cap.isOpened():
-        print(f"[ERROR] Kamera indeks {CAMERA_INDEX} tidak dapat dibuka!")
+        print("[ERROR] Tidak ada perangkat kamera yang dapat dibuka!")
         with frame_lock:
-            output_frame = None
+            latest_jpeg_bytes = None
         send_to_firebase(0, 0, 0, "KAMERA MATI")
         send_notification_to_firebase(
             "Kamera Kandang Tidak Terdeteksi",
@@ -176,17 +279,16 @@ def detection_loop():
         )
         camera_offline_notified = True
     else:
-        print(f"[INFO] Kamera indeks {CAMERA_INDEX} aktif. Memulai pemantauan Aktif-Pasif anak ayam...")
+        print(f"[INFO] Kamera indeks {active_camera_index} aktif. Memulai Identity-Locked Tracking (ID 1..5)...")
 
     while True:
         ret, frame = cap.read()
 
-        # Jika kamera terputus / dicabut di tengah jalan
         if not ret or frame is None:
             failed_reads += 1
             if failed_reads >= 10:
                 with frame_lock:
-                    output_frame = None  # Hentikan stream agar layar HP langsung abu-abu OFFLINE
+                    latest_jpeg_bytes = None
 
                 if not camera_offline_notified:
                     print("[ALERT] Koneksi kamera terputus!")
@@ -197,19 +299,15 @@ def detection_loop():
                     )
                     camera_offline_notified = True
 
-                # Coba hubungkan ulang kamera secara berkala
                 cap.release()
                 time.sleep(1.5)
-                cap = cv2.VideoCapture(CAMERA_INDEX)
-                cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+                cap = open_external_camera()
             else:
                 time.sleep(0.05)
             continue
 
-        # Kamera kembali normal
         if failed_reads > 0 or camera_offline_notified:
-            print("[INFO] Kamera kembali terhubung!")
+            print(f"[INFO] Kamera indeks {active_camera_index} kembali terhubung!")
             failed_reads = 0
             camera_offline_notified = False
 
@@ -217,95 +315,222 @@ def detection_loop():
         annotated_frame = frame.copy()
 
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        mode_cahaya = "MALAM" if np.mean(gray) < 95 else "SIANG"
+        jam_sekarang = datetime.now().hour
+        is_night = (np.mean(gray) < 95) or (jam_sekarang >= 18 or jam_sekarang < 6)
+        mode_cahaya = "MALAM" if is_night else "SIANG"
+        active_passive_limit = NIGHT_PASSIVE_LIMIT if is_night else DAY_PASSIVE_LIMIT
 
-        detections = detect_yellow_chicks(frame)
+        detections = detect_chicks_hybrid(frame)
 
-        matched_ids = set()
-        current_boxes = []
-
-        for (x1, y1, x2, y2, cx, cy) in detections:
-            best_id = None
-            best_dist = 80.0
-
-            for cid, info in tracked_chicks.items():
-                if cid in matched_ids:
+        # ==============================================================================
+        # TAHAP 1: PENUGASAN BERBASIS ID PERMANEN (JARAK + SIDIK WARNA & UKURAN TUBUH)
+        # ==============================================================================
+        candidate_pairs = []
+        for det_idx, (x1, y1, x2, y2, cx, cy, conf, det_hist, det_area) in enumerate(detections):
+            for cid, info in chick_identities.items():
+                dist = math.hypot(cx - info["cx"], cy - info["cy"])
+                if dist > 240.0:
                     continue
-                d = math.hypot(cx - info["cx"], cy - info["cy"])
-                if d < best_dist:
-                    best_dist = d
-                    best_id = cid
 
-            if best_id is None:
-                best_id = next_chick_id
-                next_chick_id += 1
-                tracked_chicks[best_id] = {
+                sim = compare_signatures(det_hist, det_area, info["hist"], info["area"])
+                hidden_penalty = 45.0 if info["attached_to"] is not None else 0.0
+                appearance_penalty = (1.0 - sim) * 90.0
+                score = dist + appearance_penalty + hidden_penalty
+                candidate_pairs.append((score, det_idx, cid))
+
+        candidate_pairs.sort(key=lambda item: item[0])
+
+        matched_dets = set()
+        visible_ids = set()
+
+        for score, det_idx, cid in candidate_pairs:
+            if det_idx in matched_dets or cid in visible_ids:
+                continue
+
+            matched_dets.add(det_idx)
+            visible_ids.add(cid)
+
+            x1, y1, x2, y2, cx, cy, conf, det_hist, det_area = detections[det_idx]
+            info = chick_identities[cid]
+            ox1, oy1, ox2, oy2 = info["box"]
+
+            info["box"] = (
+                int(0.30 * ox1 + 0.70 * x1),
+                int(0.30 * oy1 + 0.70 * y1),
+                int(0.30 * ox2 + 0.70 * x2),
+                int(0.30 * oy2 + 0.70 * y2),
+            )
+            info["cx"] = cx
+            info["cy"] = cy
+            info["last_seen"] = current_time
+            info["attached_to"] = None
+
+            info["area"] = 0.85 * info["area"] + 0.15 * det_area
+            if det_hist is not None and info["hist"] is not None:
+                info["hist"] = cv2.addWeighted(info["hist"], 0.85, det_hist, 0.15, 0)
+
+            if math.hypot(cx - info["anchor_cx"], cy - info["anchor_cy"]) >= MOVEMENT_THRESHOLD:
+                info["anchor_cx"] = cx
+                info["anchor_cy"] = cy
+                info["last_move_time"] = current_time
+
+        # Daftarkan ID permanen baru (1 s.d. 5) jika slot belum penuh
+        for det_idx, (x1, y1, x2, y2, cx, cy, conf, det_hist, det_area) in enumerate(detections):
+            if det_idx in matched_dets:
+                continue
+            if len(chick_identities) < MAX_CHICKS_IN_COOP:
+                used_ids = set(chick_identities.keys())
+                new_id = next(i for i in range(1, MAX_CHICKS_IN_COOP + 1) if i not in used_ids)
+                visible_ids.add(new_id)
+                chick_identities[new_id] = {
+                    "box": (x1, y1, x2, y2),
                     "cx": cx,
                     "cy": cy,
+                    "hist": det_hist,
+                    "area": det_area,
                     "anchor_cx": cx,
                     "anchor_cy": cy,
                     "last_move_time": current_time,
                     "last_seen": current_time,
                     "last_alert_time": 0.0,
+                    "attached_to": None,
                 }
+
+        # ==============================================================================
+        # TAHAP 2: TUMPUK MAKSIMAL 1 ID SEMBUNYI DI ATAS AYAM INDUK TERDEKAT (< 95 PX)
+        # ==============================================================================
+        # Hitung berapa ID sembunyi yang sudah menempel pada tiap induk agar tidak menumpuk 3-4 kotak!
+        attached_count = {vid: 0 for vid in visible_ids}
+        for cid, info in chick_identities.items():
+            if cid not in visible_ids and info["attached_to"] in visible_ids:
+                attached_count[info["attached_to"]] += 1
+
+        for cid, info in chick_identities.items():
+            if cid in visible_ids:
+                continue
+
+            host_id = info["attached_to"]
+            # Jika induk lama tidak valid, cari induk terdekat dalam radius 95 px yang slot tempelnya masih kosong (< 1)
+            if host_id not in visible_ids:
+                eligible_hosts = [
+                    vid for vid in visible_ids
+                    if attached_count[vid] < MAX_ATTACHED_PER_HOST
+                    and math.hypot(info["cx"] - chick_identities[vid]["cx"], info["cy"] - chick_identities[vid]["cy"]) <= ATTACH_MAX_DIST
+                ]
+                if len(eligible_hosts) > 0:
+                    nearest_host = min(
+                        eligible_hosts,
+                        key=lambda vid: math.hypot(
+                            info["cx"] - chick_identities[vid]["cx"],
+                            info["cy"] - chick_identities[vid]["cy"],
+                        ),
+                    )
+                    info["attached_to"] = nearest_host
+                    attached_count[nearest_host] += 1
+                else:
+                    # Tidak ada induk yang tersedia di dekatnya -> tahan kotak diam di posisi terakhirnya!
+                    info["attached_to"] = None
+
+            host_id = info["attached_to"]
+            if host_id in chick_identities:
+                host_info = chick_identities[host_id]
+                hx1, hy1, hx2, hy2 = host_info["box"]
+                bx1, by1, bx2, by2 = info["box"]
+                w = max(36, bx2 - bx1)
+                h = max(36, by2 - by1)
+
+                # Geser +14px agar kedua kotak terlihat jelas bertumpuk (double box)
+                nx1 = max(0, min(frame.shape[1] - w, hx1 + 14))
+                ny1 = max(0, min(frame.shape[0] - h, hy1 + 14))
+                nx2 = min(frame.shape[1], nx1 + w)
+                ny2 = min(frame.shape[0], ny1 + h)
+
+                new_cx = (nx1 + nx2) / 2.0
+                new_cy = (ny1 + ny2) / 2.0
+
+                info["box"] = (nx1, ny1, nx2, ny2)
+                info["cx"] = new_cx
+                info["cy"] = new_cy
+
+                if math.hypot(new_cx - info["anchor_cx"], new_cy - info["anchor_cy"]) >= MOVEMENT_THRESHOLD:
+                    info["anchor_cx"] = new_cx
+                    info["anchor_cy"] = new_cy
+                    info["last_move_time"] = current_time
+
+        raw_total = len(chick_identities)
+        raw_aktif = 0
+        raw_pasif = 0
+
+        for cid in sorted(chick_identities.keys()):
+            info = chick_identities[cid]
+            x1, y1, x2, y2 = info["box"]
+            idle_duration = current_time - info["last_move_time"]
+
+            min_neighbor_dist = float("inf")
+            for other_id, other_info in chick_identities.items():
+                if other_id != cid:
+                    dist = math.hypot(info["cx"] - other_info["cx"], info["cy"] - other_info["cy"])
+                    if dist < min_neighbor_dist:
+                        min_neighbor_dist = dist
+
+            is_isolated = (len(chick_identities) > 1) and (min_neighbor_dist > ISOLATION_DISTANCE)
+
+            if is_night:
+                is_passive = (idle_duration >= NIGHT_PASSIVE_LIMIT) and is_isolated
             else:
-                tracked_chicks[best_id]["cx"] = cx
-                tracked_chicks[best_id]["cy"] = cy
-                tracked_chicks[best_id]["last_seen"] = current_time
+                is_passive = (idle_duration >= DAY_PASSIVE_LIMIT)
 
-                move_dist = math.hypot(
-                    cx - tracked_chicks[best_id]["anchor_cx"],
-                    cy - tracked_chicks[best_id]["anchor_cy"],
-                )
-                if move_dist >= MOVEMENT_THRESHOLD:
-                    tracked_chicks[best_id]["anchor_cx"] = cx
-                    tracked_chicks[best_id]["anchor_cy"] = cy
-                    tracked_chicks[best_id]["last_move_time"] = current_time
-
-            matched_ids.add(best_id)
-            current_boxes.append((best_id, x1, y1, x2, y2))
-
-        expired_ids = [
-            cid for cid, info in tracked_chicks.items()
-            if (current_time - info["last_seen"]) > 2.5
-        ]
-        for cid in expired_ids:
-            del tracked_chicks[cid]
-
-        total_ayam = len(current_boxes)
-        ayam_aktif = 0
-        ayam_pasif = 0
-
-        for (cid, x1, y1, x2, y2) in current_boxes:
-            idle_duration = current_time - tracked_chicks[cid]["last_move_time"]
-
-            if idle_duration >= PASSIVE_TIME_LIMIT:
-                ayam_pasif += 1
+            if is_passive:
+                raw_pasif += 1
                 status_ayam = "PASIF"
                 box_color = (0, 0, 255)
+                label = f"ID {cid}: {status_ayam} ({int(idle_duration)}s/{int(active_passive_limit)}s)"
 
-                if (current_time - tracked_chicks[cid]["last_alert_time"]) >= ALERT_COOLDOWN:
-                    tracked_chicks[cid]["last_alert_time"] = current_time
+                if (current_time - info["last_alert_time"]) >= ALERT_COOLDOWN:
+                    info["last_alert_time"] = current_time
+                    alasan = (
+                        f"menyendiri dan tidak bergerak selama {int(idle_duration)} detik pada malam hari"
+                        if is_night
+                        else f"diam tidak aktif selama {int(idle_duration)} detik pada siang hari"
+                    )
                     send_notification_to_firebase(
                         f"Ayam ID {cid} Terdeteksi Lemas / Pasif",
-                        f"Ayam ID {cid} tidak bergerak selama {int(idle_duration)} detik. Segera cek kondisi kandang!",
+                        f"Ayam ID {cid} {alasan}. Segera cek kondisi kandang!",
                     )
             else:
-                ayam_aktif += 1
-                status_ayam = "AKTIF"
+                raw_aktif += 1
+                if is_night and idle_duration >= 30.0:
+                    status_ayam = "AKTIF (TIDUR)"
+                    label = f"ID {cid}: {status_ayam}"
+                else:
+                    status_ayam = "AKTIF"
+                    label = f"ID {cid}: {status_ayam} ({int(idle_duration)}s/{int(active_passive_limit)}s)"
+
                 box_color = (0, 220, 0)
 
-            label = f"ID {cid}: {status_ayam} ({int(idle_duration)}s/{int(PASSIVE_TIME_LIMIT)}s)"
             cv2.rectangle(annotated_frame, (x1, y1), (x2, y2), box_color, 2)
+            label_y = max(22, y1 - 8) if info["attached_to"] is None else min(frame.shape[0] - 8, y2 + 16)
             cv2.putText(
                 annotated_frame,
                 label,
-                (x1, max(22, y1 - 8)),
+                (x1, label_y),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.52,
+                0.48,
                 box_color,
                 2,
             )
+
+        count_history.append(raw_total)
+        active_history.append(raw_aktif)
+        passive_history.append(raw_pasif)
+
+        total_ayam = Counter(count_history).most_common(1)[0][0]
+        ayam_aktif = Counter(active_history).most_common(1)[0][0]
+        ayam_pasif = Counter(passive_history).most_common(1)[0][0]
+
+        if (ayam_aktif + ayam_pasif) != total_ayam:
+            ayam_pasif = min(ayam_pasif, total_ayam)
+            ayam_aktif = max(0, total_ayam - ayam_pasif)
 
         if total_ayam > 0 and (ayam_pasif / float(total_ayam)) > 0.5:
             status_kandang = "TIDAK NYAMAN"
@@ -327,8 +552,13 @@ def detection_loop():
             2,
         )
 
-        with frame_lock:
-            output_frame = annotated_frame.copy()
+        stream_frame = cv2.resize(annotated_frame, (STREAM_WIDTH, STREAM_HEIGHT))
+        ret_jpg, buffer = cv2.imencode(
+            ".jpg", stream_frame, [int(cv2.IMWRITE_JPEG_QUALITY), STREAM_JPEG_QUALITY]
+        )
+        if ret_jpg:
+            with frame_lock:
+                latest_jpeg_bytes = buffer.tobytes()
 
         if (current_time - last_firebase_sync) >= FIREBASE_SYNC_INTERVAL:
             last_firebase_sync = current_time
@@ -343,41 +573,54 @@ def detection_loop():
 
 
 # ==========================================
-# ENDPOINT FLASK VIDEO STREAM MJPEG
+# ENDPOINT FLASK VIDEO STREAM MJPEG + CORS
 # ==========================================
 def generate_mjpeg():
-    global output_frame
+    last_sent = None
     while True:
         with frame_lock:
-            if output_frame is None:
-                time.sleep(0.05)
-                continue
-            ret, buffer = cv2.imencode(".jpg", output_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
-            if not ret:
-                continue
-            frame_bytes = buffer.tobytes()
+            frame_bytes = latest_jpeg_bytes
 
+        if frame_bytes is None or frame_bytes is last_sent:
+            time.sleep(0.02)
+            continue
+
+        last_sent = frame_bytes
         yield (
             b"--frame\r\n"
             b"Content-Type: image/jpeg\r\n\r\n" + frame_bytes + b"\r\n"
         )
-        time.sleep(0.03)
+        time.sleep(STREAM_FPS_DELAY)
+
+
+@app.after_request
+def add_cors_headers(response):
+    response.headers["Access-Control-Allow-Origin"] = "*"
+    response.headers["Access-Control-Allow-Methods"] = "GET, OPTIONS"
+    response.headers["Access-Control-Allow-Headers"] = "Content-Type"
+    return response
 
 
 @app.route("/video_feed")
 def video_feed():
-    return Response(
+    resp = Response(
         generate_mjpeg(),
         mimetype="multipart/x-mixed-replace; boundary=frame",
     )
+    resp.headers["Access-Control-Allow-Origin"] = "*"
+    resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    resp.headers["X-Accel-Buffering"] = "no"
+    return resp
 
 
 if __name__ == "__main__":
     flask_thread = threading.Thread(
-        target=lambda: app.run(host="0.0.0.0", port=5000, debug=False, use_reloader=False),
+        target=lambda: app.run(
+            host="0.0.0.0", port=5000, debug=False, use_reloader=False, threaded=True
+        ),
         daemon=True,
     )
     flask_thread.start()
-    print("[INFO] Stream MJPEG berjalan di http://10.126.114.24:5000/video_feed")
+    print("[INFO] Stream MJPEG berjalan di http://localhost:5000/video_feed")
 
     detection_loop()
