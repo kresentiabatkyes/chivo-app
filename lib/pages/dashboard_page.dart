@@ -1,3 +1,5 @@
+import 'dart:ui_web' as ui_web;
+import 'package:web/web.dart' as web;
 import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
@@ -26,8 +28,9 @@ class _DashboardPageState extends State<DashboardPage> {
   int _currentIndex = 0;
   bool _isCameraConnected = true;
 
-  // Default IPv4 aktif laptop; otomatis diperbarui jika /config/stream_url di Firebase diisi
-  String _streamUrl = 'http://10.126.114.24:5000/video_feed';
+  // Default URL aktif; otomatis diperbarui jika /config/stream_url di Firebase berubah
+  String _streamUrl =
+      'https://massachusetts-material-precise-cookbook.trycloudflare.com/video_feed';
   final String _firebaseBaseUrl =
       'https://chivo-996da-default-rtdb.asia-southeast1.firebasedatabase.app';
 
@@ -853,14 +856,46 @@ class _MjpegStreamViewState extends State<MjpegStreamView> {
   bool _isDisposed = false;
   DateTime _lastFrameTime = DateTime.now();
   Timer? _watchdogTimer;
+  String? _webViewType;
 
   @override
   void initState() {
     super.initState();
-    if (!kIsWeb) {
+    if (kIsWeb) {
+      _registerWebStream(widget.streamUrl);
+    } else {
       _startWatchdog();
       _startStream();
     }
+  }
+
+  void _registerWebStream(String url) {
+    final viewType = 'mjpeg-stream-${DateTime.now().microsecondsSinceEpoch}';
+    ui_web.platformViewRegistry.registerViewFactory(viewType, (int viewId) {
+      final img = web.HTMLImageElement()
+        ..src = url
+        ..style.width = '100%'
+        ..style.height = '100%'
+        ..style.objectFit = 'cover'
+        ..style.border = 'none';
+
+      img.onLoad.listen((_) {
+        if (mounted && !_isDisposed) {
+          setState(() => _hasError = false);
+          widget.onStatusChanged?.call(true);
+        }
+      });
+
+      img.onError.listen((_) {
+        if (mounted && !_isDisposed) {
+          setState(() => _hasError = true);
+          widget.onStatusChanged?.call(false);
+        }
+      });
+
+      return img;
+    });
+    _webViewType = viewType;
   }
 
   void _setOfflineState() {
@@ -977,15 +1012,12 @@ class _MjpegStreamViewState extends State<MjpegStreamView> {
   @override
   Widget build(BuildContext context) {
     if (kIsWeb) {
-      return Image.network(
-        widget.streamUrl,
-        fit: BoxFit.cover,
-        errorBuilder: (context, error, stackTrace) {
-          WidgetsBinding.instance.addPostFrameCallback((_) {
-            widget.onStatusChanged?.call(false);
-          });
-          return _buildOfflineView();
-        },
+      if (_hasError || _webViewType == null) {
+        return _buildOfflineView();
+      }
+      return HtmlElementView(
+        key: ValueKey(_webViewType),
+        viewType: _webViewType!,
       );
     }
 
